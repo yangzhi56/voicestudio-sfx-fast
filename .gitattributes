@@ -1,0 +1,3 @@
+# Keep the patch and the reference file byte-exact: no EOL normalisation.
+*.patch -text
+upstream/main.py -text

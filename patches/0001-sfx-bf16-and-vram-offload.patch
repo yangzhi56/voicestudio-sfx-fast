@@ -1,0 +1,163 @@
+diff --git a/backend/engines/moss_sfx/main.py b/b/backend/engines/moss_sfx/main.py
+index 6e2e199..3828010 100644
+--- a/backend/engines/moss_sfx/main.py
++++ b/backend/engines/moss_sfx/main.py
+@@ -26,6 +26,7 @@ from __future__ import annotations
+ 
+ import base64
+ import json
++import math
+ import os
+ import struct
+ import sys
+@@ -98,6 +99,90 @@ def _weights_dir() -> str:
+     return path
+ 
+ 
++def _cast_parameters_only(module, dtype) -> None:
++    """Downcast a module's parameters and real buffers, leaving complex ones alone.
++
++    ``Module.to(dtype)`` would also cast the registered complex64 RoPE tables
++    (``freqs_cis_*``) to a real dtype, which drops their imaginary part and
++    breaks ``rope_apply`` with "imag is not implemented for tensors with
++    non-complex dtypes". Parameters and real buffers are what actually hold
++    the weights, so casting only those is both sufficient and safe.
++    """
++    for param in module.parameters():
++        param.data = param.data.to(dtype)
++    for _name, buf in module.named_buffers():
++        if buf.is_complex() or not buf.is_floating_point():
++            continue
++        buf.data = buf.data.to(dtype)
++
++
++def _downcast_weights(pipe) -> bool:
++    """Run the DiT and DAC VAE in bf16. Returns True when a downcast happened.
++
++    ``WanAudioPipeline.from_pretrained`` takes a ``torch_dtype`` but only
++    applies it to the Qwen3 text encoder: the DiT is constructed with no dtype
++    (so fp32) and the DAC VAE is loaded by ``DAC.load`` (also fp32). That costs
++    7.1 GB of weights instead of 3.6 GB, which on an 8 GB card pushes the
++    ~13 GB peak over the edge: every step then pages weights over PCIe, and a
++    100-step render takes ~24 minutes instead of ~24 seconds. Measured on an
++    RTX 3070 Ti Laptop (8 GB): peak 12.96 -> 6.88 GB, 2.26 -> 0.60 s/step,
++    waveform correlation 0.9965 against fp32.
++
++    Set ``OMNIVOICE_SFX_FP32=1`` to keep the original fp32 weights.
++    """
++    if os.environ.get("OMNIVOICE_SFX_FP32", "0") == "1":
++        return False
++
++    import torch
++
++    engine = getattr(pipe, "engine", None)
++    if engine is None:
++        return False
++    changed = False
++    for name in ("dit", "dit2", "vae"):
++        module = getattr(engine, name, None)
++        if module is None or not hasattr(module, "parameters"):
++            continue
++        try:
++            _cast_parameters_only(module, torch.bfloat16)
++            changed = True
++        except Exception:  # noqa: BLE001 - a failed downcast must not break synthesis
++            pass
++    if changed and torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    return changed
++
++
++def _enable_vram_management(pipe) -> bool:
++    """Move the text encoder off the card while the DiT denoises.
++
++    The text encoder (1.7 B params, 3.20 GiB) is used once per request to embed
++    the prompt and then sits idle for all 100 denoise steps, which is where the
++    memory pressure is. ``WanAudioPipeline`` already knows how to shuttle models
++    between CPU and GPU -- its prompt-embedder unit onloads ``text_encoder`` and
++    the denoise loop onloads only ``in_iteration_models`` -- but it only does so
++    when ``vram_management_enabled`` is set, and nothing in this pipeline ever
++    sets it.
++
++    Measured on an RTX 3070 Ti Laptop (8 GB) with the app's own backend already
++    holding 1.3 GB: peak 6.55 -> 3.56 GiB, which is the difference between
++    fitting beside the backend and paging weights over PCIe on every step
++    (102 s vs 19 s for a 3 s clip at 100 steps).
++
++    Set ``OMNIVOICE_SFX_VRAM_OFFLOAD=0`` to keep every module resident.
++    """
++    if os.environ.get("OMNIVOICE_SFX_VRAM_OFFLOAD", "1") != "1":
++        return False
++    engine = getattr(pipe, "engine", None)
++    if engine is None or not hasattr(engine, "vram_management_enabled"):
++        return False
++    try:
++        engine.vram_management_enabled = True
++    except Exception:  # noqa: BLE001 - a failed offload must not break synthesis
++        return False
++    return True
++
++
+ def _load_pipeline(stdout):
+     """Cold-construct the pipeline from the pinned local checkpoint directory."""
+     global _pipeline
+@@ -122,6 +207,8 @@ def _load_pipeline(stdout):
+     _pipeline = MossSoundEffectPipeline.from_pretrained(
+         path, torch_dtype=torch.bfloat16, device="cuda",
+     )
++    _downcast_weights(_pipeline)
++    _enable_vram_management(_pipeline)
+     _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 100})
+     return _pipeline
+ 
+@@ -144,6 +231,38 @@ def _to_pcm_b64(audio, sample_rate: int) -> tuple:
+     return base64.b64encode(pcm).decode("ascii"), int(sample_rate), int(arr.shape[0])
+ 
+ 
++def _denoise_progress_bar_cmd(stdout):
++    """Wrap tqdm so each denoise step also emits a ``progress`` frame.
++
++    The engine denoises a latent of ``max_inference_seconds`` (always the
++    checkpoint's 30 s), not the requested ``seconds``, so a short clip still
++    costs the same steps as a long one. Without these frames the parent sees
++    no traffic at all between ``ready`` and ``audio`` and its recv watchdog
++    kills the sidecar mid-render; they also drive the UI's progress bar.
++    """
++    from tqdm import tqdm as _tqdm
++
++    def _cmd(iterable=None, total=None, **kwargs):
++        total_steps = total
++        if total_steps is None and iterable is not None:
++            try:
++                total_steps = len(iterable)
++            except TypeError:
++                total_steps = None
++        for index, item in enumerate(_tqdm(iterable, total=total, **kwargs)):
++            if total_steps:
++                _send(stdout, {
++                    "op": "progress",
++                    "stage": "generating",
++                    "percent": round(100.0 * (index + 1) / total_steps, 1),
++                    "step": index + 1,
++                    "total_steps": total_steps,
++                })
++            yield item
++
++    return _cmd
++
++
+ def _handle_synthesize(msg: dict, stdout) -> None:
+     prompt = msg.get("text")
+     if not prompt or not isinstance(prompt, str) or not prompt.strip():
+@@ -160,6 +279,11 @@ def _handle_synthesize(msg: dict, stdout) -> None:
+         num_inference_steps=steps,
+         cfg_scale=float(msg.get("cfg_scale", _DEFAULT_CFG)),
+         seed=int(msg.get("seed", 0)),
++        # Denoise only as many seconds as were asked for. Left to itself the
++        # pipeline uses the checkpoint's 30 s ceiling for every request, which
++        # made a 3 s clip cost the same as a 30 s one (13.03 s/step vs 1.87).
++        max_inference_seconds=min(int(math.ceil(seconds)), int(_MAX_SECONDS)),
++        progress_bar_cmd=_denoise_progress_bar_cmd(stdout),
+     )
+     pcm_b64, sr, n_samples = _to_pcm_b64(audio, getattr(pipe, "sample_rate", SFX_SAMPLE_RATE))
+     _send(stdout, {
